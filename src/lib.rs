@@ -1,7 +1,8 @@
 use proc_macro::TokenStream;
+use proc_macro2::TokenStream as Tokens;
 use quote::quote;
-use syn::parse::Parser;
-use syn::{Data, DeriveInput, Fields, Lit, Meta, parse_macro_input};
+use syn::ext::IdentExt;
+use syn::{Attribute, Data, DeriveInput, Expr, Fields, LitStr, Meta, Result, parse_macro_input};
 
 #[proc_macro_derive(
     TransformDto,
@@ -9,144 +10,155 @@ use syn::{Data, DeriveInput, Fields, Lit, Meta, parse_macro_input};
 )]
 pub fn derive_transform_dto(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
+    expand(input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand(input: DeriveInput) -> Result<Tokens> {
     let ident = input.ident;
-
     let Data::Struct(data) = input.data else {
-        return syn::Error::new_spanned(ident, "TransformDto can only be derived for structs")
-            .to_compile_error()
-            .into();
+        return Err(syn::Error::new_spanned(
+            ident,
+            "TransformDto can only be derived for structs",
+        ));
     };
-
     let Fields::Named(fields) = data.fields else {
-        return syn::Error::new_spanned(ident, "TransformDto requires named struct fields")
-            .to_compile_error()
-            .into();
+        return Err(syn::Error::new_spanned(
+            ident,
+            "TransformDto requires named struct fields",
+        ));
     };
 
     let mut registrations = Vec::new();
+    for attr in input.attrs {
+        registrations.extend(registration(&attr, None)?);
+    }
     for field in fields.named {
         let Some(field_ident) = field.ident else {
             continue;
         };
-        let field_name = field_ident.to_string();
-
+        let field_name = field_ident.unraw().to_string();
         for attr in field.attrs {
-            let path = attr.path();
-            if path.is_ident("expose") || path.is_ident("transformer_expose") {
-                let options = parse_expose_options(&attr.meta);
-                registrations.push(quote! {
-                    {
-                        let mut options = ::class_transformer::ExposeOptions::default();
-                        #options
-                        ::class_transformer::Expose(
-                            ::std::any::type_name::<Self>(),
-                            Some(#field_name),
-                            options,
-                        );
-                    }
-                });
-            } else if path.is_ident("exclude") || path.is_ident("transformer_exclude") {
-                let options = parse_exclude_options(&attr.meta);
-                registrations.push(quote! {
-                    {
-                        let mut options = ::class_transformer::ExcludeOptions::default();
-                        #options
-                        ::class_transformer::Exclude(
-                            ::std::any::type_name::<Self>(),
-                            Some(#field_name),
-                            options,
-                        );
-                    }
-                });
-            }
+            registrations.extend(registration(&attr, Some(&field_name))?);
         }
     }
-
-    quote! {
-        impl #ident {
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    Ok(quote! {
+        impl #impl_generics #ident #ty_generics #where_clause {
             pub fn register_transformer_metadata() {
                 #(#registrations)*
             }
         }
-    }
-    .into()
+    })
 }
 
-fn parse_expose_options(meta: &Meta) -> proc_macro2::TokenStream {
-    let mut tokens = Vec::new();
-    let Meta::List(list) = meta else {
-        return quote! {};
-    };
-    let parser = syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated;
-    let Ok(items) = parser.parse2(list.tokens.clone()) else {
-        return quote! {};
-    };
-
-    for item in items {
-        match item {
-            Meta::NameValue(name_value) if name_value.path.is_ident("name") => {
-                if let syn::Expr::Lit(expr_lit) = name_value.value
-                    && let Lit::Str(value) = expr_lit.lit
-                {
-                    tokens.push(quote! {
-                        options.name = Some(#value.to_string());
-                    });
+fn registration(attr: &Attribute, field: Option<&str>) -> Result<Option<Tokens>> {
+    let path = attr.path();
+    let (function, options, expose) =
+        if path.is_ident("expose") || path.is_ident("transformer_expose") {
+            (quote!(Expose), quote!(ExposeOptions), true)
+        } else if path.is_ident("exclude") || path.is_ident("transformer_exclude") {
+            (quote!(Exclude), quote!(ExcludeOptions), false)
+        } else {
+            return Ok(None);
+        };
+    let mut assignments = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    match &attr.meta {
+        Meta::Path(_) => {}
+        Meta::NameValue(_) => {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "use parentheses for transformer options",
+            ));
+        }
+        Meta::List(_) => attr.parse_nested_meta(|meta| {
+            let Some(key) = meta.path.get_ident().map(|name| name.to_string()) else {
+                return Err(meta.error("expected a transformer option name"));
+            };
+            let canonical = match key.as_str() {
+                "to_class_only" | "toClassOnly" => "to_class_only",
+                "to_plain_only" | "toPlainOnly" => "to_plain_only",
+                "name" | "since" | "until" | "groups" if expose => &key,
+                _ => return Err(meta.error("unsupported transformer option")),
+            };
+            if !seen.insert(canonical.to_owned()) {
+                return Err(meta.error("duplicate transformer option"));
+            }
+            assignments.push(match canonical {
+                "name" => {
+                    let name: LitStr = meta.value()?.parse()?;
+                    quote!(options.name = Some(#name.to_owned());)
                 }
-            }
-            Meta::NameValue(name_value) if name_value.path.is_ident("since") => {
-                let value = name_value.value;
-                tokens.push(quote! {
-                    options.since = Some(#value as f64);
-                });
-            }
-            Meta::NameValue(name_value) if name_value.path.is_ident("until") => {
-                let value = name_value.value;
-                tokens.push(quote! {
-                    options.until = Some(#value as f64);
-                });
-            }
-            Meta::Path(path) if path.is_ident("to_class_only") => {
-                tokens.push(quote! {
-                    options.toClassOnly = true;
-                });
-            }
-            Meta::Path(path) if path.is_ident("to_plain_only") => {
-                tokens.push(quote! {
-                    options.toPlainOnly = true;
-                });
-            }
-            _ => {}
-        }
+                "since" => {
+                    let value: Expr = meta.value()?.parse()?;
+                    quote!(options.since = Some((#value) as f64);)
+                }
+                "until" => {
+                    let value: Expr = meta.value()?.parse()?;
+                    quote!(options.until = Some((#value) as f64);)
+                }
+                "groups" => {
+                    let list;
+                    let value = meta.value()?;
+                    syn::bracketed!(list in value);
+                    let groups =
+                        list.parse_terminated(|input| input.parse::<LitStr>(), syn::Token![,])?;
+                    let groups: Vec<_> = groups.into_iter().collect();
+                    quote!(options.groups = Some(vec![#(#groups.to_owned()),*]);)
+                }
+                "to_class_only" => quote!(options.toClassOnly = true;),
+                "to_plain_only" => quote!(options.toPlainOnly = true;),
+                _ => unreachable!(),
+            });
+            Ok(())
+        })?,
     }
-
-    quote! { #(#tokens)* }
+    let property = match field {
+        Some(field) => quote!(Some(#field)),
+        None => quote!(None::<&str>),
+    };
+    Ok(Some(quote! {
+        {
+            let mut options = ::class_transformer::#options::default();
+            #(#assignments)*
+            ::class_transformer::#function(::std::any::type_name::<Self>(), #property, options);
+        }
+    }))
 }
 
-fn parse_exclude_options(meta: &Meta) -> proc_macro2::TokenStream {
-    let mut tokens = Vec::new();
-    let Meta::List(list) = meta else {
-        return quote! {};
-    };
-    let parser = syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated;
-    let Ok(items) = parser.parse2(list.tokens.clone()) else {
-        return quote! {};
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syn::parse_quote;
 
-    for item in items {
-        match item {
-            Meta::Path(path) if path.is_ident("to_class_only") => {
-                tokens.push(quote! {
-                    options.toClassOnly = true;
-                });
+    #[test]
+    fn registers_class_metadata_and_preserves_generic_and_field_names() {
+        let input = parse_quote! {
+            #[exclude]
+            struct User<T> where T: Clone {
+                #[expose(groups = ["staff"], name = "displayName")]
+                r#type: T,
             }
-            Meta::Path(path) if path.is_ident("to_plain_only") => {
-                tokens.push(quote! {
-                    options.toPlainOnly = true;
-                });
-            }
-            _ => {}
-        }
+        };
+        let generated = expand(input).unwrap().to_string();
+        assert!(generated.contains("impl < T > User < T > where T : Clone"));
+        assert!(generated.contains("None :: < & str >"));
+        assert!(generated.contains(r#"Some ("type")"#));
+        assert!(generated.contains(r#"options . groups = Some (vec ! ["staff""#));
     }
 
-    quote! { #(#tokens)* }
+    #[test]
+    fn malformed_and_unknown_options_are_rejected() {
+        for attribute in [
+            parse_quote!(#[expose(groups = "staff")]),
+            parse_quote!(#[expose(group = ["staff"])]),
+            parse_quote!(#[expose(name = 5)]),
+            parse_quote!(#[exclude(to_plain_only = true)]),
+            parse_quote!(#[expose(toPlainOnly, to_plain_only)]),
+        ] {
+            assert!(registration(&attribute, Some("field")).is_err());
+        }
+    }
 }
