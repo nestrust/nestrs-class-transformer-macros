@@ -6,7 +6,13 @@ use syn::{Attribute, Data, DeriveInput, Expr, Fields, LitStr, Meta, Result, pars
 
 #[proc_macro_derive(
     TransformDto,
-    attributes(expose, exclude, transformer_expose, transformer_exclude)
+    attributes(
+        expose,
+        exclude,
+        transformer_expose,
+        transformer_exclude,
+        transformer_type
+    )
 )]
 pub fn derive_transform_dto(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -39,7 +45,25 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
             continue;
         };
         let field_name = field_ident.unraw().to_string();
+        let mut nested = false;
         for attr in field.attrs {
+            if attr.path().is_ident("transformer_type") {
+                if nested {
+                    return Err(syn::Error::new_spanned(attr, "duplicate nested DTO type"));
+                }
+                nested = true;
+                let ty = attr.parse_args::<syn::Type>()?;
+                registrations.push(quote! {
+                    <#ty>::__register_transformer_metadata(visited);
+                    ::class_transformer::Type(
+                        ::std::any::type_name::<Self>(),
+                        #field_name,
+                        Some(::std::any::type_name::<#ty>()),
+                        None, Default::default(), None,
+                    );
+                });
+                continue;
+            }
             registrations.extend(registration(&attr, Some(&field_name))?);
         }
     }
@@ -47,6 +71,14 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
     Ok(quote! {
         impl #impl_generics #ident #ty_generics #where_clause {
             pub fn register_transformer_metadata() {
+                Self::__register_transformer_metadata(&mut ::std::collections::HashSet::new());
+            }
+
+            #[doc(hidden)]
+            pub fn __register_transformer_metadata(visited: &mut ::std::collections::HashSet<&'static str>) {
+                if !visited.insert(::std::any::type_name::<Self>()) {
+                    return;
+                }
                 #(#registrations)*
             }
         }
@@ -55,6 +87,12 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
 
 fn registration(attr: &Attribute, field: Option<&str>) -> Result<Option<Tokens>> {
     let path = attr.path();
+    if path.is_ident("transformer_type") {
+        return Err(syn::Error::new_spanned(
+            attr,
+            "use transformer_type on fields",
+        ));
+    }
     let (function, options, expose) =
         if path.is_ident("expose") || path.is_ident("transformer_expose") {
             (quote!(Expose), quote!(ExposeOptions), true)
@@ -132,6 +170,26 @@ fn registration(attr: &Attribute, field: Option<&str>) -> Result<Option<Tokens>>
 mod tests {
     use super::*;
     use syn::parse_quote;
+
+    #[test]
+    fn registers_nested_dtos_and_rejects_invalid_targets() {
+        let input = parse_quote! {
+            struct Row { #[transformer_type(super::Child)] children: Vec<super::Child> }
+        };
+        let tokens = expand(input).unwrap().to_string();
+        assert!(tokens.contains("super :: Child > :: __register_transformer_metadata"));
+        assert!(tokens.contains("class_transformer :: Type"));
+        assert!(expand(parse_quote! { #[transformer_type(Row)] struct Row {} }).is_err());
+        assert!(
+            expand(parse_quote! { struct Row { #[transformer_type()] child: Child } }).is_err()
+        );
+        assert!(
+            expand(parse_quote! { struct Row {
+                #[transformer_type(A)] #[transformer_type(B)] child: A
+            } })
+            .is_err()
+        );
+    }
 
     #[test]
     fn registers_class_metadata_and_preserves_generic_and_field_names() {
