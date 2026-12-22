@@ -40,7 +40,16 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
     for attr in input.attrs {
         registrations.extend(registration(&attr, None)?);
     }
+    let class_registrations = registrations;
+    let mut registrations = Vec::new();
     for field in fields.named {
+        let mut flattened = false;
+        for attr in field.attrs.iter().filter(|attr| attr.path().is_ident("serde")) {
+            let args = attr.parse_args_with(
+                syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
+            )?;
+            flattened |= args.iter().any(|meta| meta.path().is_ident("flatten"));
+        }
         let Some(field_ident) = field.ident else {
             continue;
         };
@@ -53,10 +62,17 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                 }
                 nested = true;
                 let ty = attr.parse_args::<syn::Type>()?;
+                if flattened {
+                    // A flattened DTO contributes fields to its containing JSON object.
+                    registrations.push(quote! {
+                        <#ty>::__register_transformer_fields(target, visited);
+                    });
+                    continue;
+                }
                 registrations.push(quote! {
                     <#ty>::__register_transformer_metadata(visited);
                     ::class_transformer::Type(
-                        ::std::any::type_name::<Self>(),
+                        target,
                         #field_name,
                         Some(::std::any::type_name::<#ty>()),
                         None, Default::default(), None,
@@ -64,7 +80,9 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                 });
                 continue;
             }
-            registrations.extend(registration(&attr, Some(&field_name))?);
+            if let Some(tokens) = registration(&attr, Some(&field_name))? {
+                registrations.push(tokens);
+            }
         }
     }
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
@@ -79,6 +97,17 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                 if !visited.insert(::std::any::type_name::<Self>()) {
                     return;
                 }
+                let target = ::std::any::type_name::<Self>();
+                #(#class_registrations)*
+                Self::__register_transformer_fields(target, visited);
+            }
+
+            #[doc(hidden)]
+            pub fn __register_transformer_fields(
+                target: &'static str,
+                visited: &mut ::std::collections::HashSet<&'static str>,
+            ) {
+                let _ = (&target, &visited);
                 #(#registrations)*
             }
         }
@@ -161,7 +190,7 @@ fn registration(attr: &Attribute, field: Option<&str>) -> Result<Option<Tokens>>
         {
             let mut options = ::class_transformer::#options::default();
             #(#assignments)*
-            ::class_transformer::#function(::std::any::type_name::<Self>(), #property, options);
+            ::class_transformer::#function(target, #property, options);
         }
     }))
 }
@@ -170,6 +199,20 @@ fn registration(attr: &Attribute, field: Option<&str>) -> Result<Option<Tokens>>
 mod tests {
     use super::*;
     use syn::parse_quote;
+
+    #[test]
+    fn flattened_fields_use_the_containing_target() {
+        let input = parse_quote! {
+            struct Document {
+                #[serde(flatten)]
+                #[transformer_type(Metadata)]
+                metadata: Metadata,
+            }
+        };
+        let tokens = expand(input).unwrap().to_string();
+        assert!(tokens.contains("Metadata > :: __register_transformer_fields (target , visited)"));
+        assert!(!tokens.contains("class_transformer :: Type"));
+    }
 
     #[test]
     fn registers_nested_dtos_and_rejects_invalid_targets() {
